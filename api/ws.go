@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"log"
 	"net/http"
 	"sync"
@@ -15,7 +16,7 @@ var upgrader = websocket.Upgrader{
 }
 
 type wsMessage struct {
-	Type     string `json:"type"` // reaction_update, post_created, presence
+	Type     string `json:"type"` // reaction_update, post_created, presence, dm_message, typing
 	PostID   int    `json:"postId,omitempty"`
 	Likes    int    `json:"likes,omitempty"`
 	Dislikes int    `json:"dislikes,omitempty"`
@@ -27,44 +28,24 @@ type wsMessage struct {
 	// --- Direct messages ---
 	ToUserID   int         `json:"toUserId,omitempty"`
 	FromUserID int         `json:"fromUserId,omitempty"`
+	FromNick   string      `json:"fromNick,omitempty"`
 	DM         interface{} `json:"dm,omitempty"`
+
+	// --- Typing indicator ---
+	IsTyping bool `json:"isTyping,omitempty"`
 }
 
 var hub = newHub()
 
-func WS(w http.ResponseWriter, r *http.Request) {
-	// Require valid session to connect
-	userID, err := db.GetUserID(r)
-	if err != nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	c, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		log.Println("ws upgrade error:", err)
-		return
-	}
-
-	hub.add(wsClient{conn: c, userID: userID})
-	defer hub.remove(c)
-
-	// Keep connection open; we don't need to read messages for now.
-	for {
-		if _, _, err := c.ReadMessage(); err != nil {
-			return
-		}
-	}
-}
-
 type wsClient struct {
 	conn   *websocket.Conn
 	userID int
+	nick   string
 }
 
 type wsHub struct {
-	clients    map[*websocket.Conn]int // conn -> userID
-	userCounts map[int]int             // userID -> connection count
+	clients    map[*websocket.Conn]wsClient // conn -> wsClient
+	userCounts map[int]int                  // userID -> connection count
 	addCh      chan wsClient
 	remCh      chan *websocket.Conn
 	pubCh      chan wsMessage
@@ -73,7 +54,7 @@ type wsHub struct {
 
 func newHub() *wsHub {
 	h := &wsHub{
-		clients:    map[*websocket.Conn]int{},
+		clients:    map[*websocket.Conn]wsClient{},
 		userCounts: map[int]int{},
 		addCh:      make(chan wsClient),
 		remCh:      make(chan *websocket.Conn),
@@ -88,7 +69,7 @@ func (h *wsHub) run() {
 		select {
 		case c := <-h.addCh:
 			h.mu.Lock()
-			h.clients[c.conn] = c.userID
+			h.clients[c.conn] = c
 			prev := h.userCounts[c.userID]
 			h.userCounts[c.userID] = prev + 1
 			h.mu.Unlock()
@@ -98,27 +79,36 @@ func (h *wsHub) run() {
 			}
 		case c := <-h.remCh:
 			h.mu.Lock()
-			uid, ok := h.clients[c]
+			cl, ok := h.clients[c]
 			delete(h.clients, c)
 			if ok {
-				remaining := h.userCounts[uid] - 1
+				remaining := h.userCounts[cl.userID] - 1
 				if remaining <= 0 {
-					delete(h.userCounts, uid)
+					delete(h.userCounts, cl.userID)
 					// Last connection closed: broadcast offline
-					h.pubCh <- wsMessage{Type: "presence", UserID: uid, Online: false}
+					h.pubCh <- wsMessage{Type: "presence", UserID: cl.userID, Online: false}
 				} else {
-					h.userCounts[uid] = remaining
+					h.userCounts[cl.userID] = remaining
 				}
 			}
 			h.mu.Unlock()
 			_ = c.Close()
 		case msg := <-h.pubCh:
 			h.mu.RLock()
-			for c, uid := range h.clients {
+			for c, cl := range h.clients {
+				uid := cl.userID
 				// DM messages are only for the receiver (and echo to sender)
 				if msg.Type == "dm_message" {
 					if msg.ToUserID != 0 {
 						if uid != msg.ToUserID && uid != msg.FromUserID {
+							continue
+						}
+					}
+				}
+				// Typing notifications go only to the receiver
+				if msg.Type == "typing" {
+					if msg.ToUserID != 0 {
+						if uid != msg.ToUserID {
 							continue
 						}
 					}
@@ -142,8 +132,8 @@ func (h *wsHub) disconnectUser(userID int) {
 
 	h.mu.RLock()
 	var targets []*websocket.Conn
-	for c, uid := range h.clients {
-		if uid == userID {
+	for c, cl := range h.clients {
+		if cl.userID == userID {
 			targets = append(targets, c)
 		}
 	}
@@ -154,8 +144,6 @@ func (h *wsHub) disconnectUser(userID int) {
 	}
 }
 
-
-
 // liveUserOnline returns true if the user has an active WebSocket connection.
 func liveUserOnline(userID int) bool {
 	if userID <= 0 {
@@ -165,4 +153,62 @@ func liveUserOnline(userID int) bool {
 	count, ok := hub.userCounts[userID]
 	hub.mu.RUnlock()
 	return ok && count > 0
+}
+
+type wsInbound struct {
+	Type     string `json:"type"`
+	ToUserID int    `json:"toUserId"`
+	IsTyping bool   `json:"isTyping"`
+}
+
+func WS(w http.ResponseWriter, r *http.Request) {
+	// Require valid session to connect
+	userID, err := db.GetUserID(r)
+	if err != nil {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	user, err := db.GetUserByID(userID)
+	if err != nil {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	c, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Println("ws upgrade error:", err)
+		return
+	}
+	// Small limit; we only accept tiny JSON payloads.
+	c.SetReadLimit(8 * 1024)
+
+	hub.add(wsClient{conn: c, userID: userID, nick: user.Nickname})
+	defer hub.remove(c)
+
+	for {
+		_, data, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+
+		var in wsInbound
+		if err := json.Unmarshal(data, &in); err != nil {
+			continue
+		}
+		if in.Type != "typing" {
+			continue
+		}
+		if in.ToUserID <= 0 || in.ToUserID == userID {
+			continue
+		}
+
+		publish(wsMessage{
+			Type:       "typing",
+			ToUserID:   in.ToUserID,
+			FromUserID: userID,
+			FromNick:   user.Nickname,
+			IsTyping:   in.IsTyping,
+		})
+	}
 }

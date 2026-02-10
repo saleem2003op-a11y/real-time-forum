@@ -11,6 +11,7 @@ The project’s goal (per the subject) is a **“typing in progress”** engine:
 - WebSocket connection at `/ws` (authenticated via session cookie)
 - Realtime **presence** broadcast (`online` / `offline`)
 - Realtime **direct messages** (`dm_message`)
+- Realtime **typing indicator** (`typing`) with smooth animated dots
 - SQLite persistence (`forum.db`)
 - SPA frontend served by the Go server (static `index.html`, `style.css`, `js/*`)
 
@@ -88,36 +89,33 @@ The server broadcasts JSON messages.
 }
 ```
 
-## Implementing the typing indicator
+### Typing indicator
 
-The subject requires a realtime typing indicator with:
+Sent from the browser to the server (and forwarded to the other user):
+
+```json
+{ "type": "typing", "toUserId": 7, "isTyping": true }
+```
+
+Forwarded from the server to the receiver:
+
+```json
+{ "type": "typing", "toUserId": 7, "fromUserId": 42, "fromNick": "alice", "isTyping": true }
+```
+
+## Typing indicator behavior
+
+The typing indicator follows the subject requirements:
 
 - A WebSocket connection shared by both users
 - A smooth, subtle animation (no jank)
 - The *name* of the user typing
 - Auto-hide when typing stops (often with a short delay for UX)
 
-### Recommended event shape
+Implementation details:
 
-Add a new WebSocket message type (example):
-
-```json
-{ "type": "typing", "toUserId": 7, "fromUserId": 42, "isTyping": true }
-```
-
-And to stop typing:
-
-```json
-{ "type": "typing", "toUserId": 7, "fromUserId": 42, "isTyping": false }
-```
-
-### Suggested client logic (vanilla JS)
-
-- On `keydown` / `input`: send `isTyping=true` **throttled** (e.g. every 250–500ms)
-- On `blur`, `visibilitychange`, or after inactivity timeout (e.g. 800–1500ms): send `isTyping=false`
-- When receiving `typing` for the active conversation:
-  - Show `@nickname is typing` + 3-dot animation
-  - Hide after a small delay if no more typing events arrive
+- The sender emits `typing` events from the DM textarea (throttled) and stops on blur/idle.
+- The receiver shows “@name is typing” with an animated 3-dot indicator, auto-hiding shortly after typing stops.
 
 ## Data storage
 

@@ -212,6 +212,17 @@
                 }
 
                 loadUsers().catch(() => {});
+                return;
+            }
+
+            if (payload.type === 'typing') {
+                emit('typing', {
+                    toUserId: Number(payload.toUserId) || 0,
+                    fromUserId: Number(payload.fromUserId) || 0,
+                    fromNick: payload.fromNick || '',
+                    isTyping: !!payload.isTyping,
+                });
+                return;
             }
         };
 
@@ -251,6 +262,21 @@
         state.nextBeforeId = Number(data.nextBefore) || 0;
         emit('messages:init', Array.isArray(data.messages) ? data.messages : []);
         return data;
+    };
+
+    const sendTyping = (toUserId, isTyping) => {
+        const numericId = Number(toUserId);
+        if (!numericId) return false;
+        if (!state.meUserId) return false;
+
+        ensureSocket();
+        if (!state.socket || state.socket.readyState !== WebSocket.OPEN) return false;
+        try {
+            state.socket.send(JSON.stringify({ type: 'typing', toUserId: numericId, isTyping: !!isTyping }));
+            return true;
+        } catch {
+            return false;
+        }
     };
 
     const loadMoreMessages = async () => {
@@ -332,6 +358,7 @@
         activateChat,
         loadMoreMessages,
         sendMessage,
+        sendTyping,
         getUsersSnapshot,
         getActiveUser,
         getCurrentUser,
