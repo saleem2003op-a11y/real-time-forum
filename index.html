@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Real-Time Forum</title>
+    <link rel="stylesheet" href="style.css">
+    <script defer src="js/utils.js"></script>
+    <script defer src="js/spa.js"></script>
+    <script defer src="js/register.js"></script>
+    <script defer src="js/login.js"></script>
+    <script defer src="js/postCard.js"></script>
+    <script defer src="js/home.js"></script>
+    <script defer src="js/post.js"></script>
+    <script defer src="js/reactions.js"></script>
+    <script defer src="js/comments.js"></script>
+    <script defer src="js/postModal.js"></script>
+    <script defer src="js/dmService.js"></script>
+    <script defer src="js/dmUI.js"></script>
+</head>
+
+<body>
+    <div class="container">
+        <header>
+            <div class="logo" id="app-logo" role="button" tabindex="0" aria-label="Go to main page">Real‑Time Forum</div>
+            <div class="auth-buttons">
+             <span id="current-user" class="current-user" style="display:none;">
+                    Logged in as <strong id="user-username"></strong>
+                </span>
+                <a href="/login" class="login-btn" onclick="navigate('/login','login-page'); return false;" id="login-link">Login</a>
+                <a href="/register" class="login-btn" onclick="navigate('/register', 'register-page'); return false;" id="register-link">Register</a>
+               
+                <button id="logout-btn" class="logout-btn" style="display:none;">Logout</button>
+            </div>
+        </header>
+
+        <div id="app"></div>
+    </div>
+</body>
+</html>
