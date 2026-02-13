@@ -82,14 +82,25 @@
         emit('unread', null);
     };
 
+    const signalSocketCloseOnce = (socket, reason) => {
+        if (!socket) return;
+        try {
+            if (socket.__dmCloseSignaled) return;
+            socket.__dmCloseSignaled = true;
+        } catch {}
+        emit('socket:close', { reason: reason || 'close' });
+    };
+
     const teardownSocket = () => {
         if (!state.socket) return;
+        const socket = state.socket;
         try {
-            state.socket.onopen = null;
-            state.socket.onmessage = null;
-            state.socket.onerror = null;
-            state.socket.onclose = null;
-            state.socket.close();
+            signalSocketCloseOnce(socket, 'teardown');
+            socket.onopen = null;
+            socket.onmessage = null;
+            socket.onerror = null;
+            socket.onclose = null;
+            socket.close();
         } catch {}
         state.socket = null;
     };
@@ -180,7 +191,9 @@
         const wsUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`;
         state.socket = new WebSocket(wsUrl);
 
-        state.socket.onmessage = (event) => {
+        const socket = state.socket;
+
+        socket.onmessage = (event) => {
             let payload;
             try { payload = JSON.parse(event.data); } catch { return; }
             if (!payload) return;
@@ -226,8 +239,13 @@
             }
         };
 
-        state.socket.onclose = () => {
-            state.socket = null;
+        socket.onerror = () => {
+            signalSocketCloseOnce(socket, 'error');
+        };
+
+        socket.onclose = () => {
+            if (state.socket === socket) state.socket = null;
+            signalSocketCloseOnce(socket, 'close');
         };
     };
 

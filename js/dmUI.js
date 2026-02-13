@@ -269,8 +269,7 @@
         const overlay = document.getElementById('chat-overlay');
         if (!shell || !overlay) return;
         try {
-            const active = service.getActiveUser();
-            if (active?.userId) service.sendTyping(active.userId, false);
+            stopTyping();
         } catch {}
         shell.classList.remove('open');
         overlay.classList.remove('open');
@@ -464,51 +463,132 @@
     };
 
     const getTypingBox = () => document.getElementById('chat-typing');
-    const TYPING_IDLE_MS = 1100;
-    const TYPING_HIDE_MS = 1300;
-    let localTypingStopTimer = null;
+    const TYPING_IDLE_MS = 900;
+    const TYPING_HEARTBEAT_MS = 4500;
+    const REMOTE_TYPING_SAFETY_MS = 5500;
+    let isTyping = false;
+    let isSendingMessage = false;
+    let stopTypingTimer = null;
+    let typingHeartbeatTimer = null;
+    let typingToUserId = 0;
     let remoteTypingHideTimer = null;
+    let remoteTypingUserId = 0;
+    let remoteTypingNick = '';
 
     const hideTypingIndicator = () => {
         const box = getTypingBox();
         if (!box) return;
         box.style.display = 'none';
         box.innerHTML = '';
+        clearTimeout(remoteTypingHideTimer);
+        remoteTypingHideTimer = null;
+        remoteTypingUserId = 0;
+        remoteTypingNick = '';
     };
 
-    const showTypingIndicator = (nickname) => {
+    const showTypingIndicator = (nickname, fromUserId = 0) => {
         const box = getTypingBox();
         if (!box) return;
-        const safeNick = escapeHtml((nickname || '').trim() || 'User');
-        box.innerHTML = `
-            <span class="chat-typing-text">@${safeNick} is typing</span>
-            <span class="chat-typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-        `;
+        const nextNick = (nickname || '').trim() || 'User';
+        const shouldRerender = !box.innerHTML || remoteTypingNick !== nextNick || Number(remoteTypingUserId) !== Number(fromUserId);
+        if (shouldRerender) {
+            const safeNick = escapeHtml(nextNick);
+            box.innerHTML = `
+                <span class="chat-typing-text">@${safeNick} is typing</span>
+                <span class="chat-typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+            `;
+        }
+
         box.style.display = '';
+        remoteTypingNick = nextNick;
+        remoteTypingUserId = Number(fromUserId) || 0;
+
+        // Safety auto-hide in case typing:false is never received.
+        // Resetting this timer on typing:true avoids lingering without flickering.
         clearTimeout(remoteTypingHideTimer);
-        remoteTypingHideTimer = setTimeout(hideTypingIndicator, TYPING_HIDE_MS);
+        remoteTypingHideTimer = setTimeout(hideTypingIndicator, REMOTE_TYPING_SAFETY_MS);
     };
 
-    const stopLocalTypingSoon = () => {
-        clearTimeout(localTypingStopTimer);
-        localTypingStopTimer = setTimeout(() => {
-            const active = service.getActiveUser();
-            if (active?.userId) service.sendTyping(active.userId, false);
+    const clearStopTypingTimer = () => {
+        if (!stopTypingTimer) return;
+        clearTimeout(stopTypingTimer);
+        stopTypingTimer = null;
+    };
+
+    const clearTypingHeartbeat = () => {
+        if (!typingHeartbeatTimer) return;
+        clearInterval(typingHeartbeatTimer);
+        typingHeartbeatTimer = null;
+    };
+
+    const stopTyping = () => {
+        clearStopTypingTimer();
+        clearTypingHeartbeat();
+        const toUserId = Number(typingToUserId) || 0;
+        typingToUserId = 0;
+
+        if (!isTyping) return;
+        isTyping = false;
+
+        if (toUserId) {
+            try { service.sendTyping(toUserId, false); } catch {}
+        }
+    };
+
+    const startTypingHeartbeat = () => {
+        clearTypingHeartbeat();
+        typingHeartbeatTimer = setInterval(() => {
+            if (!isTyping) return;
+            const toUserId = Number(typingToUserId) || Number(service.getActiveUser()?.userId) || 0;
+            if (!toUserId) return;
+            try { service.sendTyping(toUserId, true); } catch {}
+        }, TYPING_HEARTBEAT_MS);
+    };
+
+    const scheduleStopTyping = () => {
+        clearStopTypingTimer();
+        const forUserId = Number(typingToUserId) || 0;
+        stopTypingTimer = setTimeout(() => {
+            if (!isTyping) return;
+            if (!forUserId || Number(typingToUserId) !== forUserId) return;
+            stopTyping();
         }, TYPING_IDLE_MS);
     };
 
-    const notifyLocalTyping = throttle(() => {
+    const onComposerInput = () => {
+        if (isSendingMessage) return;
+        updateComposerState();
         const active = service.getActiveUser();
-        if (!active?.userId) return;
-        if (!active.online) return;
-        service.sendTyping(active.userId, true);
-        stopLocalTypingSoon();
-    }, 320);
+        if (!active?.userId || !active.online) {
+            stopTyping();
+            return;
+        }
+
+        const activeUserId = Number(active.userId) || 0;
+        if (!activeUserId) {
+            stopTyping();
+            return;
+        }
+
+        if (typingToUserId && Number(typingToUserId) !== activeUserId) {
+            stopTyping();
+        }
+
+        typingToUserId = activeUserId;
+        if (!isTyping) {
+            isTyping = true;
+            try { service.sendTyping(activeUserId, true); } catch {}
+            startTypingHeartbeat();
+        }
+
+        scheduleStopTyping();
+    };
 
     const openConversation = async (user) => {
         const err = document.getElementById('chat-error');
         if (err) err.textContent = '';
         try {
+            stopTyping();
             await service.activateChat(user);
             syncChatPane();
         } catch (error) {
@@ -577,13 +657,18 @@
                     return;
                 }
                 try {
+                    // Stop typing instantly when sending a message (same tick, before send).
+                    isSendingMessage = true;
+                    typingToUserId = Number(active.userId) || 0;
+                    stopTyping();
                     await service.sendMessage(content);
                     if (input) input.value = '';
-                    try { service.sendTyping(active.userId, false); } catch {}
                     updateComposerState();
                     service.refreshUsers().catch(() => {});
                 } catch (error) {
                     if (err) err.textContent = error?.message || 'Failed to send message';
+                } finally {
+                    isSendingMessage = false;
                 }
             });
         }
@@ -591,13 +676,11 @@
         const input = document.getElementById('chat-input');
         if (input) {
             input.addEventListener('input', () => {
-                updateComposerState();
-                notifyLocalTyping();
+                onComposerInput();
             });
             input.addEventListener('change', updateComposerState);
             input.addEventListener('blur', () => {
-                const active = service.getActiveUser();
-                if (active?.userId) service.sendTyping(active.userId, false);
+                stopTyping();
             });
             input.addEventListener('keydown', (event) => {
                 if (event.key !== 'Enter') return;
@@ -611,8 +694,7 @@
 
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState !== 'hidden') return;
-            const active = service.getActiveUser();
-            if (active?.userId) service.sendTyping(active.userId, false);
+            stopTyping();
         });
     };
 
@@ -661,10 +743,16 @@
     service.on('users', renderPresencePanels);
     service.on('unread', renderPresencePanels);
     service.on('active', (user) => {
+        stopTyping();
         if (user) setActiveHeader(user);
         hideTypingIndicator();
         syncChatPane();
         renderPresencePanels();
+    });
+
+    service.on('socket:close', () => {
+        stopTyping();
+        hideTypingIndicator();
     });
 
     service.on('typing', (payload) => {
@@ -678,10 +766,11 @@
         if (fromUserId !== Number(active.userId)) return;
         if (!payload?.isTyping) {
             clearTimeout(remoteTypingHideTimer);
-            remoteTypingHideTimer = setTimeout(hideTypingIndicator, 180);
+            remoteTypingHideTimer = null;
+            hideTypingIndicator();
             return;
         }
-        showTypingIndicator(payload?.fromNick || active.nickname || '');
+        showTypingIndicator(payload?.fromNick || active.nickname || '', fromUserId);
     });
     service.on('messages:init', (messages) => {
         renderMessageList(Array.isArray(messages) ? messages : []);
@@ -691,7 +780,13 @@
         syncChatPane();
     });
     service.on('messages:append', (message) => {
-        if (message) appendMessages([message]);
+        if (!message) return;
+        appendMessages([message]);
+        // Receiving a message implies the sender is no longer typing.
+        const active = service.getActiveUser();
+        if (active && Number(message.senderId) === Number(active.userId)) {
+            hideTypingIndicator();
+        }
     });
     service.on('messages:prepend', (messages) => {
         if (messages?.length) prependMessages(messages);
